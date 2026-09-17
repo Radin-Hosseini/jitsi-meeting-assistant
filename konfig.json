@@ -1,0 +1,13 @@
+{
+    "raum": "radin-agent-test-2",
+    "jitsi_domain": "meet.jit.si",
+    "bot_name": "Meeting Assistant",
+    "agenten_server_adresse": "http://localhost:8000/transkript",
+    "untertitel_automatisch": true,
+    "modell": "gpt-4o-mini",
+    "llm_zeitlimit_sekunden": 60,
+    "prompt_datei": "prompts/faktenchecker.txt",
+    "kontext_fenster": null,
+    "sperrzeit_sekunden": 30,
+    "max_text_laenge": 500
+}

@@ -1,0 +1,9 @@
+# Zugangsdaten
+.env
+
+# Lokale Python-Umgebung und Bytecode
+.venv/
+__pycache__/
+
+# Meeting-Protokolle: enthalten Transkripte realer Personen
+protokolle/
