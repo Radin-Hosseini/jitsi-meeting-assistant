@@ -1,7 +1,8 @@
-"""Agenten-Server: Transkript rein → Gedächtnis → AGENT → validiere → Aktion raus.
+"""Agenten-Server: Transkript (oder Ton) rein → Gedächtnis → AGENT → validiere → Aktion raus.
 Starten: ./.venv/bin/uvicorn server:anwendung --port 8000 --reload
 Ein Agent ist eine Funktion (paket, kontext) -> {"aktion": "chat", "text": ...} | {"aktion": "nichts"}."""
 
+import base64
 import json
 import time
 from collections import deque
@@ -11,7 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 from konfig import konfig
-from llm import MODELL, frage_llm
+from llm import MODELL, WHISPER_MODELL, frage_llm, transkribiere
 from logbuch import protokolliere
 
 # ─── Einstellungen ───────────────────────────────────────────
@@ -52,6 +53,14 @@ class TranskriptPaket(BaseModel):
     sprecher: str
     nachricht_id: str
     zeitstempel: str   # Empfangszeit im Browser
+    quelle: str = "jitsi"         # "jitsi" oder "whisper"
+    nur_vergleich: bool = False   # Modus "beide": nur protokollieren, der Agent sieht den Satz nicht
+
+
+class TonPaket(BaseModel):
+    """Tonstück von bot.js: ein Satz als WAV (Base64)."""
+    ton_base64: str
+    nachricht_id: str
 
 
 # ─── Helfer ──────────────────────────────────────────────────
@@ -205,13 +214,12 @@ def validiere(aktion) -> dict:
     return aktion
 
 
-# ─── Endpunkt ────────────────────────────────────────────────
+# ─── Gemeinsame Kette ────────────────────────────────────────
 
-@anwendung.post("/transkript")
-def transkript_empfangen(paket: TranskriptPaket) -> dict:
-    """Ein finaler Transkript-Satz rein, eine Aktion raus."""
+def verarbeite(paket: TranskriptPaket) -> dict:
+    """Ein Satz rein, eine Aktion raus; egal ob er von Jitsi oder von Whisper kommt."""
     melde("transkript_empfangen", f"[{paket.zeitstempel}] {paket.sprecher}: {paket.text}",
-          sprecher=paket.sprecher, text=paket.text,
+          sprecher=paket.sprecher, text=paket.text, quelle=paket.quelle,
           nachricht_id=paket.nachricht_id, bot_zeit=paket.zeitstempel)
 
     gedaechtnis.append(f"{paket.sprecher}: {paket.text}")
@@ -229,3 +237,38 @@ def transkript_empfangen(paket: TranskriptPaket) -> dict:
         gedaechtnis.append(f"{BOT_NAME}: {aktion['text']}")
 
     return aktion
+
+
+# ─── Endpunkte ───────────────────────────────────────────────
+
+@anwendung.post("/transkript")
+def transkript_empfangen(paket: TranskriptPaket) -> dict:
+    """Ein fertiger Satz, von Jitsi oder von Whisper (siehe /ton)."""
+    if paket.nur_vergleich:
+        melde("vergleich_jitsi", f"[{paket.zeitstempel}] {paket.sprecher}: {paket.text}",
+              sprecher=paket.sprecher, text=paket.text,
+              nachricht_id=paket.nachricht_id, bot_zeit=paket.zeitstempel)
+        return schweigen()
+
+    return verarbeite(paket)
+
+
+@anwendung.post("/ton")
+def ton_empfangen(paket: TonPaket) -> dict:
+    """Tonstück rein, erkannter Text raus. Den Satz schickt bot.js danach selbst an /transkript."""
+    start = time.monotonic()
+
+    try:
+        wav = base64.b64decode(paket.ton_base64)
+        text = transkribiere(wav)
+    except Exception as fehler:
+        melde("whisper_fehler", str(fehler), fehler=str(fehler),
+              nachricht_id=paket.nachricht_id, dauer_ms=vergangene_ms(start))
+        return {"transkript": ""}
+
+    dauer_ms = vergangene_ms(start)
+    melde("whisper_antwort", f"({dauer_ms} ms, {len(wav) // 1000} kB) {text!r}",
+          modell=WHISPER_MODELL, dauer_ms=dauer_ms, ton_bytes=len(wav), text=text,
+          nachricht_id=paket.nachricht_id)
+
+    return {"transkript": text}

@@ -3,13 +3,13 @@
 Ein kleines, leicht anpassbares Starter Kit, um KI-Agenten zu bauen, die an Jitsi-Meetings
 teilnehmen.
 
-Das Kit übernimmt alles rund um den Agenten: Beitritt zum Meeting, Empfang der
-Live-Transkripte, Anfrage an ein Sprachmodell, Posten im Chat, Protokollierung für die
+Das Kit übernimmt alles rund um den Agenten: Beitritt zum Meeting, Transkription des
+Gesprochenen, Anfrage an ein Sprachmodell, Posten im Chat, Protokollierung für die
 Auswertung. **Die Aufgabe eines Teams ist nur das Verhalten des Agenten.** Im einfachsten
 Fall ist das eine Textdatei.
 
 ```
-Sprechen  →  Jitsi transkribiert  →  Bot (Browser)  →  Python-Server  →  LLM
+Sprechen  →  Transkription  →  Bot (Browser)  →  Python-Server  →  LLM
                                                                           ↓
               Chatnachricht im Meeting  ←  Bot  ←  geprüfte Aktion  ←  Entscheidung
 ```
@@ -24,7 +24,7 @@ Sprechen  →  Jitsi transkribiert  →  Bot (Browser)  →  Python-Server  → 
 - Ein **API-Schlüssel** eines OpenAI-kompatiblen Anbieters (Chat-Modell und Whisper), z. B. OpenAI.
   Andere Anbieter stellt man über `LLM_BASIS_URL` in der `.env` ein
 - Eine Jitsi-Instanz (Standard: `meet.jit.si`, einstellbar über `jitsi_domain` in `konfig.json`)
-- Zwei Terminals und ein Browser
+- Zwei Terminals und Chrome, Edge oder Opera (nur sie können den Ton eines Tabs mitschneiden)
 
 ### Einrichten
 
@@ -60,13 +60,20 @@ python3 -m http.server 8080
 **Browser:** <http://localhost:8080> öffnen. Der Bot tritt als „Meeting Assistant" bei.
 Erscheint eine Vorschaltseite, einmal auf *Beitreten* klicken.
 
-> **Der Bot muss als Erster in den Raum.** Auf dieser Jitsi-Instanz wird der erste
-> Teilnehmer Moderator, und nur der Moderator kann Untertitel starten.
+Dann rechts auf **Mitschnitt starten** klicken. Im Dialog des Browsers den Bot-Tab wählen
+und „Tab-Audio teilen" eingeschaltet lassen. Neben dem Knopf zeigt „Tonpegel", ob der Bot
+etwas hört.
 
-**Jetzt selbst beitreten** (zweiter Tab oder zweites Gerät):
+**Jetzt selbst beitreten** (zweites Gerät oder zweiter Tab):
 `https://meet.jit.si/<dein Raumname>`
-(Der Bot schaltet die Untertitel zwei Sekunden nach dem Beitritt selbst ein. Das Protokoll
-auf der Bot-Seite zeigt dann `Transkription: AN`. Falls nicht: Untertitel (CC) von Hand einschalten.)
+
+Der Bot hört nur, was aus dem Meeting kommt, also die anderen Teilnehmer. Wer ihn im
+Jitsi-Fenster stumm schaltet oder die Lautstärke des Tabs abdreht, macht ihn taub.
+
+> Mit `"transkription": "jitsi"` in `konfig.json` nutzt der Bot stattdessen Jitsis eigene
+> Untertitel. Dann entfällt der Klick, aber **der Bot muss als Erster in den Raum**: Auf
+> dieser Instanz wird der erste Teilnehmer Moderator, und nur er kann Untertitel starten.
+> Mehr dazu in Abschnitt 3.
 
 Jeder gesprochene Satz erscheint in Terminal 1. Ob und wann der Bot im Meeting-Chat
 antwortet, bestimmt der aktive Prompt (siehe Abschnitt 4).
@@ -84,17 +91,18 @@ antwortet, bestimmt der aktive Prompt (siehe Abschnitt 4).
 | `llm.py` | Der LLM-Adapter, die einzige Datei, die mit dem LLM-Anbieter spricht | du den Anbieter wechselst |
 | `logbuch.py` | Protokollierung für die Forschung (JSONL) | du zusätzliche Felder brauchst |
 | `bot.js` + `index.html` | Der Bot im Browser (Jitsi IFrame API) | fast nie |
+| `ton.js` + `pcm-wandler.js` | Schneiden den Tab-Ton mit und teilen ihn an Sprechpausen in Sätze (nur im Whisper-Modus) | Sätze zerhackt oder zu spät ankommen |
 | `protokolle/` | Eine Protokolldatei pro Server-Lauf | du dein Experiment auswertest |
-| `tests/` | Kleine Einzelprüfungen (Verbindung, Parser, Validierung) | etwas nicht funktioniert oder nach Änderungen an `server.py` |
+| `tests/` | Kleine Einzelprüfungen (Verbindung, Parser, Validierung, Ton-Eingang) | etwas nicht funktioniert oder nach Änderungen an `server.py` |
 
 ---
 
 ## 3. Wie es funktioniert
 
-1. **Jitsi** transkribiert das Gesprochene (läuft bereits auf der Instanz).
-2. **bot.js** erhält jeden finalen Satz über das IFrame-API-Ereignis
-   `transcriptionChunkReceived` und schickt ihn per POST an den Server:
-   `{text, sprecher, nachricht_id, zeitstempel}`.
+1. Das Gesprochene wird **transkribiert**: von Whisper oder von Jitsi selbst, siehe
+   „Zwei Wege zum Text" weiter unten.
+2. **bot.js** schickt jeden fertigen Satz per POST an den Server:
+   `{text, sprecher, nachricht_id, zeitstempel, quelle}`.
 3. **server.py** hängt den Satz ans **Gedächtnis** und fragt den aktiven Agenten nach einer
    **Aktion**.
 4. Der **LLM-Agent** (`entscheide_llm`) legt dem Modell den System-Prompt und das Gespräch
@@ -108,6 +116,33 @@ antwortet, bestimmt der aktive Prompt (siehe Abschnitt 4).
 
 Die eigenen Nachrichten des Bots wandern zurück ins Gedächtnis. So weiß das Modell, was
 es schon gesagt hat.
+
+### Zwei Wege zum Text
+
+In `konfig.json` legt `"transkription"` fest, woher die Sätze kommen:
+
+- `"jitsi"`: Jitsis eingebaute Untertitel. Der Bot erhält jeden finalen Satz über das
+  IFrame-API-Ereignis `transcriptionChunkReceived`. Braucht keinen Klick, der Text kommt
+  aber erst mehrere Sekunden nach dem Satzende.
+- `"whisper"`: Der Bot schneidet den Ton seines eigenen Tabs mit, teilt ihn an Sprechpausen
+  in Sätze und schickt jedes Stück an `/ton`. Der Server lässt es von Whisper in der
+  LLM-Anbieter transkribieren und gibt den Text zurück. Den schickt der Bot
+  dann wie einen Satz von Jitsi an `/transkript`, ab hier ist alles gleich.
+  Deutlich schneller, braucht aber Chrome, Edge oder Opera und nach dem Beitritt einen Klick
+  auf **Mitschnitt starten**. Im Dialog des Browsers den Bot-Tab wählen und „Tab-Audio
+  teilen" eingeschaltet lassen.
+
+- `"beide"`: Zum Vergleichen laufen beide Wege gleichzeitig. Die Bot-Konsole zeigt jede
+  Zeile mit `[Jitsi]` oder `[Whisper]`. Den Agenten füttert nur Whisper; Jitsis Sätze werden
+  bloß als `vergleich_jitsi` protokolliert, sonst bekäme das Modell jeden Satz doppelt.
+  Der Bot muss dafür zuerst im Raum sein, weil nur der Moderator die Untertitel starten kann.
+
+**Stoppuhr:** Klicke in die Bot-Konsole und drücke am Satzende die Leertaste. Die nächste
+Zeile jeder Quelle zeigt dann, wie viele Sekunden nach der Marke sie ankam, zum Beispiel
+`[Whisper +1,4 s]`.
+
+Im Tab-Ton sind alle Stimmen gemischt. Den Namen zum Satz liefert deshalb Jitsi: Der Bot
+merkt sich, wen Jitsi zuletzt als aktiven Sprecher gemeldet hat.
 
 ### Das Aktionsformat: der Vertrag zwischen Agent und Bot
 
@@ -147,7 +182,10 @@ in `konfig.json` ändert, passt diese Zeile im Prompt mit an.
 | `modell` | Name des Chat-Modells beim Anbieter, z. B. `gpt-4o-mini` |
 | `llm_zeitlimit_sekunden` | Nach so vielen Sekunden wird die LLM-Anfrage aufgegeben (der Bot schweigt dann) |
 | `raum`, `bot_name`, `jitsi_domain`, `agenten_server_adresse` | Wo und als wer der Bot beitritt, und wohin er Transkripte schickt |
-| `untertitel_automatisch` | `true` = der Bot schaltet die Untertitel nach dem Beitritt selbst ein (nur als Moderator, also wenn er zuerst im Raum ist) |
+| `untertitel_automatisch` | `true` = der Bot schaltet die Untertitel nach dem Beitritt selbst ein (nur als Moderator, also wenn er zuerst im Raum ist). Nur im Modus `"jitsi"` |
+| `transkription` | `"jitsi"`, `"whisper"` oder `"beide"`, siehe „Zwei Wege zum Text" |
+| `ton_server_adresse`, `whisper_modell`, `sprache` | Wohin der Bot Tonstücke schickt, welches Whisper-Modell sie transkribiert und in welcher Sprache |
+| `sprechpause_ms` | So lange Stille beendet einen Satz. Kleiner = schneller, aber Sätze werden beim Luftholen zerschnitten |
 
 ### Stufe 3: Entscheidungslogik schreiben (Python)
 
@@ -192,12 +230,14 @@ Jeder Server-Lauf schreibt `protokolle/<JJJJ-MM-TT_HH-MM-SS>.jsonl`: ein JSON-Ob
 
 | `ereignis` | Felder | Bedeutung |
 |---|---|---|
-| `transkript_empfangen` | `sprecher`, `text`, `nachricht_id`, `bot_zeit` | ein Satz kam an (`bot_zeit` = Empfang im Browser) |
+| `transkript_empfangen` | `sprecher`, `text`, `quelle`, `nachricht_id`, `bot_zeit` | ein Satz kam an (`quelle` = `jitsi` oder `whisper`, `bot_zeit` = Empfang im Browser) |
+| `whisper_antwort` | `modell`, `dauer_ms`, `ton_bytes`, `text`, `nachricht_id` | Whisper hat ein Tonstück transkribiert (dieselbe `nachricht_id` wie der Satz danach) |
+| `vergleich_jitsi` | `sprecher`, `text`, `nachricht_id`, `bot_zeit` | nur im Modus `beide`: Jitsis Fassung desselben Satzes, der Agent sah sie nicht |
 | `llm_anfrage` | `modell`, `prompt_zeichen` | das Modell wurde gefragt |
 | `llm_antwort` | `dauer_ms`, `roh` | die rohe Antwort und ihre Dauer |
 | `aktion` | `aktion`, `text`, `agent` | was der Server an den Bot zurückgab |
 | `sperrzeit` | `stelle` (`vor_llm` / `nach_llm` / `schluesselwort`) | eine Antwort wurde durch die Sperrzeit unterdrückt |
-| `llm_fehler`, `parse_fehler`, `validierung` | `fehler` / `grund`, … | eine Sicherheitsschicht hat eingegriffen |
+| `llm_fehler`, `whisper_fehler`, `parse_fehler`, `validierung` | `fehler` / `grund`, … | eine Sicherheitsschicht hat eingegriffen |
 
 Jede Zeile trägt außerdem `zeit` (UTC), `sitzung` (Startzeit des Servers) und `raum`.
 
@@ -218,7 +258,9 @@ Repository.
 
 | Symptom | Ursache / Lösung |
 |---|---|
-| Bot tritt bei, aber keine `TRANSKRIPT_EMPFANGEN`-Zeilen in Terminal 1 | Untertitel (CC) nicht an, oder der Bot ist nicht Moderator (muss **zuerst** beitreten) |
+| Whisper-Modus: „Tonpegel" bleibt bei 0 oder „(still)", obwohl jemand spricht | Im Teilen-Dialog war „Tab-Audio teilen" aus, der Bot wurde im Jitsi-Fenster stumm geschaltet, oder du sprichst in das Mikrofon des Bot-Rechners statt als Teilnehmer ins Meeting |
+| Whisper-Modus: Sätze erscheinen erst nach etwa einer Minute | Die erste Verbindung zum LLM-Anbieter hängt. `llm.py` erzwingt deshalb IPv4; prüfen, ob diese Zeile noch drin ist |
+| Jitsi-Modus: Bot tritt bei, aber keine `TRANSKRIPT_EMPFANGEN`-Zeilen in Terminal 1 | Untertitel (CC) nicht an, oder der Bot ist nicht Moderator (muss **zuerst** beitreten) |
 | `TRANSKRIPT_EMPFANGEN` erscheint, aber nichts im Chat | Terminal 1 prüfen: Sperrzeit aktiv? `LLM_FEHLER`? Dann die Browser-Konsole des Bot-Tabs |
 | Bot-Seite zeigt nach einer Codeänderung altes Verhalten | Browser-Cache. Hard-Reload im Bot-Tab (`Cmd+Shift+R`) |
 | `konfig.json` oder Prompt geändert, nichts passiert | `--reload` überwacht nur `.py`. Server neu starten |
@@ -231,8 +273,9 @@ Repository.
 | Bot-Tab: CORS-Fehler in der Konsole | Server läuft nicht auf Port 8000, oder `agenten_server_adresse` in `konfig.json` ist falsch |
 
 Einzelprüfungen, aus dem Projektordner: `./.venv/bin/python tests/test_llm.py` (Verbindung +
-aktuelle Modell-Liste), `tests/test_parse.py` und `tests/test_validiere.py` (Parser und
-Validierung, selbstprüfend und ohne LLM; nach jeder Änderung an `server.py` laufen lassen).
+aktuelle Modell-Liste), `tests/test_parse.py`, `tests/test_validiere.py` und `tests/test_ton.py`
+(Parser, Validierung und Ton-Eingang, selbstprüfend und ohne LLM; nach jeder Änderung an
+`server.py` laufen lassen).
 
 ---
 
@@ -247,3 +290,6 @@ Validierung, selbstprüfend und ohne LLM; nach jeder Änderung an `server.py` la
   in Ordnung; ein billiger Vorfilter (nur bei Anrede fragen) ist die naheliegende erste
   Optimierung.
 - **Die Transkription halluziniert** bei stillen, offenen Mikrofonen; einen Filter gibt es noch nicht.
+  Das gilt auch für Whisper: Aus Geräuschen ohne Sprache macht es gern Sätze wie „Vielen Dank."
+- **Sprechernamen im Whisper-Modus sind eine Näherung.** Reden zwei Personen gleichzeitig oder
+  direkt nacheinander, bekommt der Satz den Namen dessen, den Jitsi gerade als aktiv meldet.

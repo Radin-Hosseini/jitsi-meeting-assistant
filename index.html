@@ -73,6 +73,29 @@
             font-size: 14px;
         }
 
+        #mitschnitt {
+            margin-top: 14px;
+            padding: 8px 14px;
+            border: 1px solid var(--akzent);
+            border-radius: 4px;
+            background: var(--akzent);
+            color: #fff;
+            font: inherit;
+            font-size: 14px;
+            cursor: pointer;
+        }
+
+        #pegel {
+            margin-left: 10px;
+            color: var(--gedaempft);
+            font-size: 13px;
+        }
+
+        #mitschnitt:disabled {
+            opacity: .5;
+            cursor: default;
+        }
+
         h2 {
             margin: 0;
             padding: 14px 22px 6px;
@@ -142,13 +165,16 @@
     <aside>
         <header>
             <h1>Meeting Assistant</h1>
-            <p>Bot-Konsole – hier sieht man, was der Bot gerade tut.</p>
+            <p>Bot-Konsole: hier sieht man, was der Bot gerade tut.</p>
+            <button id="mitschnitt" hidden>Mitschnitt starten</button>
+            <span id="pegel"></span>
         </header>
         <h2>Protokoll</h2>
         <div id="log"></div>
     </aside>
 
     <script src="https://meet.jit.si/external_api.js"></script>
+    <script src="ton.js"></script>
     <script src="bot.js"></script>
 
 </body>

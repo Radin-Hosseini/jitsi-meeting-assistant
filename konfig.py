@@ -5,6 +5,7 @@ import json
 
 PFLICHTFELDER = (
     "raum", "jitsi_domain", "bot_name", "agenten_server_adresse", "untertitel_automatisch",
+    "transkription", "ton_server_adresse", "whisper_modell", "sprache", "sprechpause_ms",
     "modell", "llm_zeitlimit_sekunden", "prompt_datei",
     "kontext_fenster", "sperrzeit_sekunden", "max_text_laenge",
 )
