@@ -14,13 +14,20 @@ PROTOKOLL_ORDNER.mkdir(exist_ok=True)
 
 PROTOKOLL_DATEI = PROTOKOLL_ORDNER / f"{SITZUNGS_ID}.jsonl"
 
+raum = konfig["raum"]   # Startwert; die Bot-Seite kann einen anderen Raum wählen
+
+
+def setze_raum(neuer_raum: str) -> None:
+    global raum
+    raum = neuer_raum
+
 
 def protokolliere(ereignis: str, **felder) -> None:
     """Hängt ein Ereignis an die Protokolldatei an; Schreibfehler stoppen den Agenten nie."""
     eintrag = {
         "zeit": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
         "sitzung": SITZUNGS_ID,
-        "raum": konfig["raum"],
+        "raum": raum,
         "ereignis": ereignis,
         **felder,
     }

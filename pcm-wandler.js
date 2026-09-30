@@ -5,10 +5,8 @@ class PcmWandler extends AudioWorkletProcessor {
     constructor(optionen) {
         super();
 
-        const abtastrate = optionen.processorOptions.abtastrate;
-        const haeppchenSekunden = optionen.processorOptions.haeppchenSekunden;
-
-        this.haeppchenGroesse = abtastrate * haeppchenSekunden;
+        // sampleRate ist im Worklet eine globale Variable: die Abtastrate des Tonkontexts.
+        this.haeppchenGroesse = Math.round(sampleRate * optionen.processorOptions.haeppchenSekunden);
         this.puffer = new Int16Array(this.haeppchenGroesse);
         this.position = 0;
         this.laeuft = true;

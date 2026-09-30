@@ -13,7 +13,7 @@ server.protokolliere = lambda *args, **felder: None
 STILL = {"aktion": "nichts"}
 
 faelle = [
-    ("Erlaubt: none",
+    ("Erlaubt: nichts",
      {"aktion": "nichts"},
      {"aktion": "nichts"}),
 
@@ -31,6 +31,14 @@ faelle = [
 
     ("Dictionary ohne aktion-Feld",
      {"text": "Hallo"},
+     STILL),
+
+    ("Liste statt Aktionsname",
+     {"aktion": ["chat"], "text": "Hallo"},
+     STILL),
+
+    ("Dictionary statt Aktionsname",
+     {"aktion": {"art": "chat"}, "text": "Hallo"},
      STILL),
 
     ("Chat ohne Text",

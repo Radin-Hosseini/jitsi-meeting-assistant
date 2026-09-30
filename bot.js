@@ -1,266 +1,172 @@
-// Browser-Bot: tritt per Jitsi IFrame API bei, liefert Gesprochenes an server.py
-// und führt die Antwort-Aktion aus. Einstellungen: konfig.json.
-// Zwei Wege zum Text: "jitsi" (eingebaute Untertitel) oder "whisper" (Tab-Ton, siehe ton.js).
-// "beide" lässt sie zum Vergleich nebeneinander laufen; den Agenten füttert dann nur Whisper.
+// Browser-Bot: tritt dem Jitsi-Meeting bei (spuren.js), schickt jeden gesprochenen Satz
+// an server.py und führt die Antwort-Aktion aus. Startwerte: konfig.json.
+//
+// Weg eines Satzes: Tonspur eines Teilnehmers → Satz als WAV (ton.js) → /ton (Whisper)
+//                   → /transkript (Agent) → Aktion, z. B. eine Chatnachricht.
+// Was man davon auf der Seite sieht, steht in anzeige.js.
 
-const UNTERTITEL_VERZOEGERUNG_MS = 2000;   // bis Jitsi die Moderator-Rolle gesetzt hat
-const UNBEKANNT = "Unbekannt";
-
-function melde(text) {
-    const zeile = document.createElement("div");
-    zeile.textContent = new Date().toLocaleTimeString() + "  " + text;
-    document.querySelector("#log").prepend(zeile);
-}
-
-// Skriptfehler wären sonst nur in der Browser-Konsole sichtbar.
-window.addEventListener("error", (ereignis) => melde("SKRIPTFEHLER: " + ereignis.message));
-
-// ─── Stoppuhr: Leertaste am Satzende ──────────────────────
-// Die nächste Zeile jeder Quelle zeigt, wie viele Sekunden nach der Marke sie ankam.
-
-let satzendeZeit = null;
-let gemessen = {};
-
-function abstandSeitMarke(quelle) {
-    if (satzendeZeit === null || gemessen[quelle]) return "";
-
-    gemessen[quelle] = true;
-    const sekunden = (performance.now() - satzendeZeit) / 1000;
-    return "+" + sekunden.toFixed(1).replace(".", ",") + " s";
-}
-
-document.addEventListener("keydown", (ereignis) => {
-    if (ereignis.code !== "Space" || ereignis.repeat) return;
-
-    ereignis.preventDefault();
-    document.activeElement.blur();   // sonst drückt die Leertaste den Mitschnitt-Knopf
-
-    satzendeZeit = performance.now();
-    gemessen = {};
-    melde("── Satzende markiert ──");
-});
-
-document.addEventListener("keyup", (ereignis) => {
-    if (ereignis.code === "Space") ereignis.preventDefault();
-});
-
-// ─── Start ────────────────────────────────────────────────
+// Skriptfehler und gescheiterte Versprechen wären sonst nur in der Browser-Konsole sichtbar.
+window.addEventListener("error", (ereignis) => melde("Skriptfehler: " + ereignis.message, true));
+window.addEventListener("unhandledrejection", (ereignis) => melde("Skriptfehler: " + ereignis.reason, true));
 
 fetch("konfig.json")
     .then(antwort => antwort.json())
-    .then(konfig => starteBot(konfig))
-    .catch(fehler => melde("konfig.json fehlt oder ist kaputt: " + fehler));
+    .then(starteBot, fehler => melde("konfig.json fehlt oder ist kaputt: " + fehler, true));
+
+// Schickt daten als JSON an den Server und gibt seine Antwort zurück. Ohne daten wird nur gelesen.
+async function frageServer(pfad, daten) {
+    const antwort = await fetch(pfad, daten && {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(daten)
+    }).catch(() => { throw new Error("Server nicht erreichbar"); });
+
+    const inhalt = await antwort.json().catch(() => ({}));
+
+    if (!antwort.ok) {
+        throw new Error(typeof inhalt.detail === "string" ? inhalt.detail : "Server meldet Fehler " + antwort.status);
+    }
+    return inhalt;
+}
 
 function starteBot(konfig) {
 
-    const modus = konfig.transkription;
-    const mitWhisper = modus === "whisper" || modus === "beide";
-    const mitJitsi = modus === "jitsi" || modus === "beide";
-    const nurVergleich = modus === "beide";
+    const formular = document.querySelector("#einstellungen");
+    const knopf = document.querySelector("#beitritt");
 
-    const optionen = {
-        roomName: konfig.raum,
-        width: "100%",
-        height: 700,
-        parentNode: document.querySelector("#meet"),
+    let meeting = null;      // { sendeChat, verlasse }, solange der Bot im Meeting ist
+    let tonKontext = null;
+    let botName = konfig.bot_name;
 
-        userInfo: {
-            displayName: konfig.bot_name
-        },
+    // ─── Einstellungen: Raum, Name, Verhalten ─────────────────
 
-        // prejoinConfig greift auf dieser Instanz nicht (serverseitig gesperrt).
-        configOverwrite: {
-            startWithAudioMuted: true,
-            startWithVideoMuted: true,
-            prejoinPageEnabled: false,
-            prejoinConfig: {
-                enabled: false
-            }
-        }
-    };
-
-    const jitsi = new JitsiMeetExternalAPI(konfig.jitsi_domain, optionen);
-
-    let eigeneId = null;
-
-    jitsi.addEventListener("videoConferenceJoined", (ereignis) => {
-        eigeneId = ereignis.id;
-        melde("Beigetreten als " + ereignis.displayName);
-
-        if (mitWhisper) {
-            melde("Transkription über Whisper: bitte den Mitschnitt starten");
-        }
-
-        // Untertitel starten kann nur der Moderator = der erste im Raum.
-        if (mitJitsi && konfig.untertitel_automatisch) {
-            setTimeout(() => {
-                jitsi.executeCommand("toggleSubtitles");
-                melde("Untertitel angefordert (automatisch)");
-            }, UNTERTITEL_VERZOEGERUNG_MS);
-        }
-    });
-
-    jitsi.addEventListener("errorOccurred", (ereignis) => {
-        melde("FEHLER: " + ereignis.name);
-        console.log("FEHLER:", ereignis);
-    });
-
-    // ─── Gemeinsamer Weg: Satz → Server → Aktion ──────────────
-
-    // Zeilenkopf: im Vergleichsmodus die Quelle, nach einer Leertasten-Marke der Abstand.
-    function kopf(quelle) {
-        const teile = [];
-        if (nurVergleich) teile.push(quelle);
-
-        const abstand = abstandSeitMarke(quelle);
-        if (abstand) teile.push(abstand);
-
-        return teile.length ? "[" + teile.join(" ") + "] " : "";
+    // Die Auswahl zeigt immer, was der Server wirklich gelten lässt.
+    function zeigeStand(stand) {
+        zeigeVerhalten(stand.prompts, stand.prompt_datei, wechsleVerhalten);
     }
 
-    function sendeSatz(satz) {
-        fetch(konfig.agenten_server_adresse, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ ...satz, zeitstempel: new Date().toISOString() })
-        })
-        .then(antwort => antwort.json())
-        .then(fuehreAus)
-        .catch(fehler => melde("Server nicht erreichbar: " + fehler));
-    }
-
-    function fuehreAus(daten) {
-        console.log("SERVER SAGT:", daten);
-
-        if (daten.aktion === "chat") {
-            jitsi.executeCommand("sendChatMessage", daten.text);
-        }
-    }
-
-    // ─── Weg 1: Jitsis eigene Transkription ───────────────────
-
-    jitsi.addEventListener("transcribingStatusChanged", (ereignis) => {
-        melde("Transkription: " + (ereignis.on ? "AN" : "AUS"));
-    });
-
-    jitsi.addEventListener("transcriptionChunkReceived", (ereignis) => {
-        if (!mitJitsi) return;
-
-        console.log("TRANSKRIPT:", ereignis);
-
-        const transkript = ereignis.data;   // Nutzlast liegt unter event.data
-
-        if (!transkript.final) {             // nur Endfassungen, keine Zwischenstände
-            return;
-        }
-
-        melde(kopf("Jitsi") + transkript.participant.name + ": " + transkript.final);
-
-        sendeSatz({
-            text: transkript.final,
-            sprecher: transkript.participant.name,
-            nachricht_id: transkript.messageID,
-            quelle: "jitsi",
-            nur_vergleich: nurVergleich   // im Vergleichsmodus füttert nur Whisper den Agenten
-        });
-    });
-
-    // ─── Weg 2: Tab-Ton → Whisper ─────────────────────────────
-
-    if (!mitWhisper) return;
-
-    // Im Tab-Ton sind alle Stimmen gemischt. Wer spricht, weiß nur Jitsi.
-    let aktiverSprecher = null;
-    let satzSprecher = UNBEKANNT;
-
-    jitsi.addEventListener("dominantSpeakerChanged", (ereignis) => {
-        aktiverSprecher = jitsi.getDisplayName(ereignis.id) || null;
-    });
-
-    function werSpricht() {
-        if (aktiverSprecher) return aktiverSprecher;
-
-        // Noch keine Meldung von Jitsi: bei nur einem Gast ist der Fall trotzdem klar.
-        const gaeste = jitsi.getParticipantsInfo().filter(person => person.participantId !== eigeneId);
-        return gaeste.length === 1 ? gaeste[0].displayName : UNBEKANNT;
-    }
-
-    // Erst Ton → Text (/ton), dann läuft der Satz denselben Weg wie einer von Jitsi.
-    function sendeStueck(wav) {
-        const sprecher = satzSprecher;
-        const nachrichtId = crypto.randomUUID();
-
-        fetch(konfig.ton_server_adresse, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ ton_base64: alsBase64(wav), nachricht_id: nachrichtId })
-        })
-        .then(antwort => antwort.json())
-        .then(daten => {
-            if (!daten.transkript) return;
-
-            melde(kopf("Whisper") + sprecher + ": " + daten.transkript);
-
-            sendeSatz({
-                text: daten.transkript,
-                sprecher: sprecher,
-                nachricht_id: nachrichtId,
-                quelle: "whisper"
+    function wechsleVerhalten(promptDatei) {
+        frageServer("/einstellungen", { prompt_datei: promptDatei })
+            .then(stand => {
+                zeigeStand(stand);
+                melde("Verhalten: " + verhaltensName(promptDatei));
+            })
+            .catch(fehler => {
+                melde("Verhalten nicht geändert: " + fehler.message, true);
+                frageServer("/einstellungen").then(zeigeStand).catch(() => {});
             });
-        })
-        .catch(fehler => melde("Server nicht erreichbar: " + fehler));
     }
 
-    // ─── Knopf und Pegelanzeige ───────────────────────────────
+    fuelleFormular(konfig);
 
-    const knopf = document.querySelector("#mitschnitt");
-    const pegelAnzeige = document.querySelector("#pegel");
-    knopf.hidden = false;
+    frageServer("/einstellungen")
+        .then(zeigeStand)
+        .catch(fehler => melde(fehler.message, true));
 
-    function zeigeBereit() {
-        knopf.textContent = "Mitschnitt starten";
-        knopf.onclick = starte;
-        pegelAnzeige.textContent = "";
-    }
+    // ─── Satz → Server → Aktion ───────────────────────────────
 
-    function zeigePegel(wert, istSprache) {
-        pegelAnzeige.textContent = "Tonpegel " + wert + (istSprache ? " (Sprache)" : " (still)");
-    }
-
-    async function starte() {
-        knopf.disabled = true;
+    // Erst Ton → Text (/ton), dann der Satz an den Agenten (/transkript).
+    async function liefereStueck(wav, sprecher) {
+        const damals = meeting;   // Antworten zählen nur, solange der Bot in diesem Meeting ist
+        const nachrichtId = crypto.randomUUID();
+        const eintrag = neuerSatz(sprecher);   // steht sofort da, der Text folgt
 
         try {
-            await starteMitschnitt({
-                pauseMs: konfig.sprechpause_ms,
-                beiSprache: () => { satzSprecher = werSpricht(); },   // zählt: wer zuletzt im Satz sprach
-                beiStueck: sendeStueck,
-                beiPegel: zeigePegel,
-                beiEnde: () => { melde("Mitschnitt beendet"); zeigeBereit(); }
+            const { transkript } = await frageServer("/ton", { ton_base64: alsBase64(wav), nachricht_id: nachrichtId });
+
+            if (!transkript || meeting !== damals) return;
+
+            eintrag.setzeText(transkript);
+            eintrag.wirdGeprueft(true);
+
+            const aktion = await frageServer("/transkript", {
+                text: transkript,
+                sprecher: sprecher,
+                nachricht_id: nachrichtId,
+                zeitstempel: new Date().toISOString()
             });
 
-            melde("Mitschnitt läuft");
-            knopf.textContent = "Mitschnitt stoppen";
-            knopf.onclick = stoppeMitschnitt;
+            if (meeting && meeting === damals) fuehreAus(aktion);
         } catch (fehler) {
-            melde("FEHLER: " + fehler.message);
-            stoppeMitschnitt();
-            zeigeBereit();
+            melde(fehler.message, true);
+        } finally {
+            eintrag.schliesseAb();
+        }
+    }
+
+    function fuehreAus(aktion) {
+        if (aktion.aktion === "chat") {
+            meeting.sendeChat(aktion.text);
+            zeigeAntwort(botName, aktion.text);
+        }
+    }
+
+    // ─── Beitreten und Verlassen ──────────────────────────────
+
+    async function trittBei() {
+        const eingabe = liesFormular();
+
+        knopf.disabled = true;
+        sperreFormular(true);
+        zeigeZustand("verbindet");
+
+        try {
+            // Gleich beim Klick anlegen: ohne Nutzeraktion hält der Browser den Ton an.
+            tonKontext = new AudioContext({ sampleRate: ABTASTRATE });
+
+            // Der Server muss Raum und Namen kennen: fürs Protokoll, das Gedächtnis und den Prompt.
+            zeigeStand(await frageServer("/einstellungen", { raum: eingabe.raum, bot_name: eingabe.botName }));
+            botName = eingabe.botName;
+
+            meeting = await starteSpuren({
+                konfig: { ...konfig, raum: eingabe.raum, bot_name: eingabe.botName },
+                tonKontext: tonKontext,
+                beiMeldung: melde,
+                beiStueck: liefereStueck,
+                beiPegel: zeigePegel,
+                beiSpurWeg: entfernePegel,
+                beiAbbruch: (grund) => {
+                    melde("Meeting verloren: " + grund, true);
+                    raeumeAuf();
+                }
+            });
+
+            zeigeZustand("drin");
+            knopf.textContent = "Verlassen";
+        } catch (fehler) {
+            melde("Beitritt gescheitert: " + fehler.message, true);
+            raeumeAuf();
         } finally {
             knopf.disabled = false;
         }
     }
 
-    zeigeBereit();
-}
-
-function alsBase64(puffer) {
-    const bytes = new Uint8Array(puffer);
-    let binaer = "";
-
-    // In Blöcken, sonst sprengt ein langes Stück die Argumentgrenze von fromCharCode.
-    for (let i = 0; i < bytes.length; i += 0x8000) {
-        binaer += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    function verlasse() {
+        meeting.verlasse();
+        melde("Meeting verlassen");
+        raeumeAuf();
     }
-    return btoa(binaer);
+
+    // Zurück in den Ausgangszustand, egal ob verlassen, gescheitert oder abgebrochen.
+    function raeumeAuf() {
+        meeting = null;
+
+        if (tonKontext) {
+            tonKontext.close();
+            tonKontext = null;
+        }
+
+        leerePegel();
+        sperreFormular(false);
+        zeigeZustand("draussen");
+        knopf.textContent = "Beitreten";
+    }
+
+    // Der Knopf und die Eingabetaste in einem Feld lösen dasselbe aus.
+    formular.onsubmit = (ereignis) => {
+        ereignis.preventDefault();
+        if (meeting) verlasse(); else trittBei();
+    };
+
+    knopf.disabled = false;
 }

@@ -1,74 +1,17 @@
-// Tab-Ton mitschneiden und an Sprechpausen in Sätze schneiden.
-// Jeder fertige Satz geht als WAV (16 kHz, Mono) an die Funktion beiStueck. Nur Chrome, Edge, Opera.
+// Einen Tonstrom an Sprechpausen in Sätze schneiden.
+// Jeder fertige Satz geht als WAV (16 kHz, Mono) an beiStueck.
 
 const ABTASTRATE = 16000;
 const HAEPPCHEN_SEKUNDEN = 0.1;
 const HAEPPCHEN_MS = HAEPPCHEN_SEKUNDEN * 1000;
 
 const PEGEL_SCHWELLE = 250;     // darüber gilt ein Häppchen als Sprache (16-Bit-Skala)
-const VORLAUF_HAEPPCHEN = 3;    // Ton vor dem ersten lauten Häppchen mitnehmen
+const VORLAUF_HAEPPCHEN = 3;    // so viel Ton vor dem ersten lauten Häppchen kommt mit
 const MIN_SPRACHE_MS = 400;     // kürzere Stücke sind Klicks oder Räuspern
 const MAX_STUECK_MS = 15000;    // spätestens dann wird geschnitten
+const PEGEL_TAKT_MS = 200;      // so oft wird der Tonpegel gemeldet
 
-let tonStrom = null;
-let tonKontext = null;
-let wandler = null;
-let rueckrufe = null;
-
-let vorlauf = [];
-let stueck = [];
-let spricht = false;
-let stilleMs = 0;
-let spracheMs = 0;
-
-let hoechsterPegel = 0;
-let haeppchenSeitAnzeige = 0;
-
-// ─── Mitschnitt ───────────────────────────────────────────
-
-// einstellungen: { pauseMs, beiSprache(), beiStueck(wav), beiPegel(wert, istSprache), beiEnde() }
-async function starteMitschnitt(einstellungen) {
-    // Der Browser fragt, was geteilt werden soll: diesen Tab wählen und „Tab-Audio teilen" anlassen.
-    tonStrom = await navigator.mediaDevices.getDisplayMedia({
-        video: true,
-        audio: { channelCount: 1, sampleRate: ABTASTRATE },
-        preferCurrentTab: true,
-        selfBrowserSurface: "include"
-    });
-
-    rueckrufe = einstellungen;
-
-    if (tonStrom.getAudioTracks().length === 0) {
-        throw new Error("Keine Tonspur geteilt. Im Dialog „Tab-Audio teilen“ aktivieren.");
-    }
-
-    tonKontext = new AudioContext({ sampleRate: ABTASTRATE });
-    await tonKontext.audioWorklet.addModule("pcm-wandler.js");
-
-    wandler = new AudioWorkletNode(tonKontext, "pcm-wandler", {
-        processorOptions: { abtastrate: tonKontext.sampleRate, haeppchenSekunden: HAEPPCHEN_SEKUNDEN }
-    });
-
-    wandler.port.onmessage = (ereignis) => pruefeHaeppchen(ereignis.data);
-
-    tonKontext.createMediaStreamSource(tonStrom).connect(wandler);
-    wandler.connect(tonKontext.destination);
-
-    // Feuert, wenn jemand in der Browser-Leiste auf „Teilen beenden" klickt.
-    tonStrom.getAudioTracks()[0].addEventListener("ended", stoppeMitschnitt);
-}
-
-function stoppeMitschnitt() {
-    if (wandler) { wandler.port.postMessage("stopp"); wandler.disconnect(); wandler = null; }
-    if (tonStrom) { tonStrom.getTracks().forEach(spur => spur.stop()); tonStrom = null; }
-    if (tonKontext) { tonKontext.close(); tonKontext = null; }
-
-    vorlauf = [];
-    stueck = [];
-    spricht = false;
-
-    if (rueckrufe) { rueckrufe.beiEnde(); rueckrufe = null; }
-}
+const WANDLER_ADRESSE = "pcm-wandler.js";
 
 // ─── Sätze schneiden ──────────────────────────────────────
 
@@ -78,55 +21,95 @@ function pegel(haeppchen) {
     return Math.sqrt(summe / haeppchen.length);
 }
 
-function pruefeHaeppchen(haeppchen) {
-    if (!rueckrufe) return;   // Nachzügler nach dem Stoppen
+// Eigener Zustand pro Tonquelle. Gibt die Funktion zurück, die jedes Häppchen prüft.
+// rueckrufe: { pauseMs, beiStueck(wav), beiPegel(wert, istSprache) }
+function erzeugeSatzschneider(rueckrufe) {
+    let vorlauf = [];
+    let stueck = [];
+    let spricht = false;
+    let stilleMs = 0;
+    let spracheMs = 0;
 
-    const wert = pegel(haeppchen);
-    const laut = wert > PEGEL_SCHWELLE;
+    let hoechsterPegel = 0;
+    let haeppchenSeitAnzeige = 0;
 
-    // Einmal pro Sekunde den lautesten Wert melden: zeigt, ob überhaupt Ton ankommt.
-    hoechsterPegel = Math.max(hoechsterPegel, wert);
-    if (++haeppchenSeitAnzeige * HAEPPCHEN_MS >= 1000) {
-        rueckrufe.beiPegel(Math.round(hoechsterPegel), hoechsterPegel > PEGEL_SCHWELLE);
-        hoechsterPegel = 0;
-        haeppchenSeitAnzeige = 0;
-    }
+    return function pruefeHaeppchen(haeppchen) {
+        const wert = pegel(haeppchen);
+        const laut = wert > PEGEL_SCHWELLE;
 
-    if (laut) rueckrufe.beiSprache();
+        // Regelmäßig den lautesten Wert melden: zeigt, ob überhaupt Ton ankommt.
+        hoechsterPegel = Math.max(hoechsterPegel, wert);
+        if (++haeppchenSeitAnzeige * HAEPPCHEN_MS >= PEGEL_TAKT_MS) {
+            rueckrufe.beiPegel(Math.round(hoechsterPegel), hoechsterPegel > PEGEL_SCHWELLE);
+            hoechsterPegel = 0;
+            haeppchenSeitAnzeige = 0;
+        }
 
-    if (!spricht) {
-        vorlauf.push(haeppchen);
-        if (vorlauf.length > VORLAUF_HAEPPCHEN) vorlauf.shift();
+        if (!spricht && !laut) {
+            vorlauf.push(haeppchen);
+            if (vorlauf.length > VORLAUF_HAEPPCHEN) vorlauf.shift();
+            return;
+        }
 
-        if (laut) {
+        if (!spricht) {
             spricht = true;
-            stueck = vorlauf;
+            stueck = [...vorlauf, haeppchen];
             vorlauf = [];
             stilleMs = 0;
             spracheMs = HAEPPCHEN_MS;
+            return;
         }
-        return;
-    }
 
-    stueck.push(haeppchen);
+        stueck.push(haeppchen);
 
-    if (laut) {
-        stilleMs = 0;
-        spracheMs += HAEPPCHEN_MS;
-    } else {
-        stilleMs += HAEPPCHEN_MS;
-    }
-
-    const satzZuEnde = stilleMs >= rueckrufe.pauseMs;
-    const zuLang = stueck.length * HAEPPCHEN_MS >= MAX_STUECK_MS;
-
-    if (satzZuEnde || zuLang) {
-        if (spracheMs >= MIN_SPRACHE_MS) {
-            rueckrufe.beiStueck(baueWav(stueck));
+        if (laut) {
+            stilleMs = 0;
+            spracheMs += HAEPPCHEN_MS;
+        } else {
+            stilleMs += HAEPPCHEN_MS;
         }
-        spricht = false;
-        stueck = [];
-    }
+
+        const satzZuEnde = stilleMs >= rueckrufe.pauseMs;
+        const zuLang = stueck.length * HAEPPCHEN_MS >= MAX_STUECK_MS;
+
+        if (satzZuEnde || zuLang) {
+            if (spracheMs >= MIN_SPRACHE_MS) rueckrufe.beiStueck(baueWav(stueck));
+            spricht = false;
+            stueck = [];
+        }
+    };
+}
+
+// ─── Tonstrom anschließen ─────────────────────────────────
+
+// Hängt einen Tonstrom an Wandler und Satzschneider. Gibt die Funktion zum Trennen zurück.
+// tonKontext muss mit ABTASTRATE laufen: new AudioContext({ sampleRate: ABTASTRATE })
+async function verbindeTonStrom(tonKontext, tonStrom, rueckrufe) {
+    await tonKontext.audioWorklet.addModule(WANDLER_ADRESSE);
+
+    const wandler = new AudioWorkletNode(tonKontext, "pcm-wandler", {
+        processorOptions: { haeppchenSekunden: HAEPPCHEN_SEKUNDEN }
+    });
+
+    const pruefeHaeppchen = erzeugeSatzschneider(rueckrufe);
+    let verbunden = true;
+
+    wandler.port.onmessage = (ereignis) => {
+        if (verbunden) pruefeHaeppchen(ereignis.data);   // Nachzügler nach dem Trennen verwerfen
+    };
+
+    const quelle = tonKontext.createMediaStreamSource(tonStrom);
+    quelle.connect(wandler);
+
+    // Ohne Anschluss ans Ziel ruft der Browser den Wandler nicht auf. Zu hören ist nichts, er gibt Stille aus.
+    wandler.connect(tonKontext.destination);
+
+    return function trenne() {
+        verbunden = false;
+        wandler.port.postMessage("stopp");
+        quelle.disconnect();
+        wandler.disconnect();
+    };
 }
 
 // ─── WAV-Datei bauen ──────────────────────────────────────
@@ -161,4 +144,15 @@ function baueWav(haeppchenListe) {
     }
 
     return puffer;
+}
+
+function alsBase64(puffer) {
+    const bytes = new Uint8Array(puffer);
+    let binaer = "";
+
+    // In Blöcken, sonst sprengt ein langes Stück die Argumentgrenze von fromCharCode.
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+        binaer += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    }
+    return btoa(binaer);
 }

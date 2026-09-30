@@ -1,4 +1,4 @@
-"""Prüft /ton (Ton → Text) und den Vergleichsmodus von /transkript. Kein Netz nötig.
+"""Prüft /ton: aus einem Tonstück wird Text, Fehler enden in leerem Text. Kein Netz nötig.
 Ausführen: ./.venv/bin/python tests/test_ton.py"""
 
 import base64
@@ -11,63 +11,50 @@ import server
 
 server.protokolliere = lambda *args, **felder: None
 
-STILL = {"aktion": "nichts"}
+WAV = base64.b64encode(b"RIFF-Attrappe").decode()
+
+whisper_aufrufe = []
 
 
-def ton_paket() -> server.TonPaket:
-    return server.TonPaket(ton_base64=base64.b64encode(b"RIFF-Attrappe").decode(),
-                           nachricht_id="test-1")
-
-
-def satz_paket(text: str, **felder) -> server.TranskriptPaket:
-    return server.TranskriptPaket(text=text, sprecher="Radin", nachricht_id="test-2",
-                                  zeitstempel="2026-01-01T00:00:00Z", **felder)
+def whisper_attrappe(text: str):
+    def transkribiere(wav: bytes) -> str:
+        whisper_aufrufe.append(wav)
+        return text
+    return transkribiere
 
 
 def whisper_kaputt(wav: bytes) -> str:
     raise RuntimeError("Whisper nicht erreichbar")
 
 
-gesehen = []
+def agent_darf_nicht_laufen(satz, kontext) -> dict:
+    raise AssertionError("/ton darf den Agenten nicht fragen")
 
 
-def agent_attrappe(satz, kontext) -> dict:
-    gesehen.append((satz.sprecher, satz.text, satz.quelle))
-    return {"aktion": "chat", "text": "Verstanden"}
+server.AGENT = agent_darf_nicht_laufen
 
-
-server.AGENT = agent_attrappe
-
-ton_faelle = [
-    ("Text erkannt", lambda wav: "Hallo zusammen", {"transkript": "Hallo zusammen"}),
-    ("Leerer Text", lambda wav: "", {"transkript": ""}),
-    ("Whisper-Fehler: leerer Text statt Absturz", whisper_kaputt, {"transkript": ""}),
+# (Name, Whisper-Attrappe, Base64, erwartete Antwort, wie oft Whisper gefragt wird)
+faelle = [
+    ("Text erkannt", whisper_attrappe("Hallo zusammen"), WAV, {"transkript": "Hallo zusammen"}, 1),
+    ("Nichts erkannt", whisper_attrappe(""), WAV, {"transkript": ""}, 1),
+    ("Whisper-Fehler: leerer Text statt Absturz", whisper_kaputt, WAV, {"transkript": ""}, 0),
+    ("Leeres Tonstück: Whisper wird nicht gefragt", whisper_attrappe("x"), "", {"transkript": ""}, 0),
+    ("Kein Base64: Whisper wird nicht gefragt", whisper_attrappe("x"), "!!!!", {"transkript": ""}, 0),
+    ("Zu großes Tonstück: Whisper wird nicht gefragt", whisper_attrappe("x"),
+     "A" * (server.MAX_TON_ZEICHEN + 4), {"transkript": ""}, 0),
 ]
 
-fehler = 0
+bestanden = 0
 
-for name, whisper_attrappe, erwartet in ton_faelle:
-    server.transkribiere = whisper_attrappe
-    ergebnis = server.ton_empfangen(ton_paket())
-    ok = ergebnis == erwartet
-    fehler += not ok
-    print(("✓" if ok else "✗"), "/ton:", name, "" if ok else f"→ {ergebnis!r}")
+for name, attrappe, ton, erwartet, erwartete_aufrufe in faelle:
+    whisper_aufrufe.clear()
+    server.transkribiere = attrappe
 
-von_whisper = server.transkript_empfangen(satz_paket("Hallo zusammen", quelle="whisper"))
-nur_vergleich = server.transkript_empfangen(satz_paket("Nur zum Vergleich", nur_vergleich=True))
+    ergebnis = server.ton_empfangen(server.TonPaket(ton_base64=ton, nachricht_id="test"))
 
-pruefungen = [
-    ("/ton fragt den Agenten nie selbst", len(gesehen) == 1),
-    ("Whisper-Satz läuft durch die normale Kette", von_whisper == {"aktion": "chat", "text": "Verstanden"}),
-    ("Agent sieht Sprecher und Quelle", gesehen == [("Radin", "Hallo zusammen", "whisper")]),
-    ("Satz steht mit Namen im Gedächtnis", "Radin: Hallo zusammen" in server.gedaechtnis),
-    ("Vergleichssatz: schweigen, Agent und Gedächtnis sehen ihn nicht",
-     nur_vergleich == STILL and "Radin: Nur zum Vergleich" not in server.gedaechtnis),
-]
+    ok = ergebnis == erwartet and len(whisper_aufrufe) == erwartete_aufrufe
+    bestanden += ok
+    print(f"{'✓' if ok else '✗'} {name}: {ergebnis!r}")
 
-for name, ok in pruefungen:
-    fehler += not ok
-    print(("✓" if ok else "✗"), name)
-
-print("\nAlle Tests bestanden." if fehler == 0 else f"\n{fehler} Test(s) fehlgeschlagen.")
-sys.exit(1 if fehler else 0)
+print(f"\n{bestanden}/{len(faelle)} bestanden")
+raise SystemExit(0 if bestanden == len(faelle) else 1)

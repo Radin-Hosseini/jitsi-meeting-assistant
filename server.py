@@ -1,66 +1,92 @@
-"""Agenten-Server: Transkript (oder Ton) rein → Gedächtnis → AGENT → validiere → Aktion raus.
-Starten: ./.venv/bin/uvicorn server:anwendung --port 8000 --reload
+"""Agenten-Server: liefert die Bot-Seite aus, macht aus Ton Text und fragt den Agenten nach einer Aktion.
+Starten: ./.venv/bin/uvicorn server:anwendung --port 8000 --reload, dann http://localhost:8000 öffnen.
 Ein Agent ist eine Funktion (paket, kontext) -> {"aktion": "chat", "text": ...} | {"aktion": "nichts"}."""
 
 import base64
 import json
+import threading
 import time
 from collections import deque
+from pathlib import Path
 
-from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from konfig import konfig
 from llm import MODELL, WHISPER_MODELL, frage_llm, transkribiere
-from logbuch import protokolliere
+from logbuch import protokolliere, setze_raum
 
-# ─── Einstellungen ───────────────────────────────────────────
+# ─── Feste Werte ─────────────────────────────────────────────
 
-BOT_NAME = konfig["bot_name"]
 KONTEXT_FENSTER = konfig["kontext_fenster"]      # None = unbegrenzt
 SPERRZEIT_SEKUNDEN = konfig["sperrzeit_sekunden"]
 MAX_TEXT_LAENGE = konfig["max_text_laenge"]
 
 SCHLUESSELWORT = "assistent"
+UNBEKANNT = "Unbekannt"
 VORSCHAU_ZEICHEN = 80
 VERWORFEN_ZEICHEN = 200
 
-with open(konfig["prompt_datei"], encoding="utf-8") as datei:
-    SYSTEM_PROMPT = datei.read()
+PROMPT_ORDNER = Path("prompts")
+PLATZHALTER_BOT_NAME = "{bot_name}"   # steht so in den Prompt-Dateien
+MAX_NAME_LAENGE = 60
+MAX_SATZ_LAENGE = 2000
+MAX_TON_ZEICHEN = 2_000_000           # Base64; ein Satz von 15 Sekunden hat rund 650.000
+
+# Nur diese Dateien liefert der Server aus, nie den ganzen Ordner: dort liegt auch die .env.
+SEITEN_DATEIEN = {
+    "index.html": "text/html",
+    "anzeige.js": "text/javascript",
+    "bot.js": "text/javascript",
+    "spuren.js": "text/javascript",
+    "ton.js": "text/javascript",
+    "pcm-wandler.js": "text/javascript",
+    "konfig.json": "application/json",
+}
 
 # ─── Server + Zustand ────────────────────────────────────────
 
 anwendung = FastAPI()
 
-# Bot-Seite läuft auf anderem Port → CORS nötig; lokal alles erlauben.
-anwendung.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# Anfragen laufen parallel in mehreren Threads; die Sperre schützt alles Veränderliche hier.
+sperre = threading.Lock()
 
-# "Sprecher: Satz"-Zeilen, neueste zuletzt; nur im RAM, ein Speicher für alle Räume.
+# Was die Bot-Seite zur Laufzeit ändern darf; Startwerte aus konfig.json.
+einstellungen = {
+    "raum": konfig["raum"],
+    "bot_name": konfig["bot_name"],
+    "prompt_datei": konfig["prompt_datei"],
+}
+
+if not Path(einstellungen["prompt_datei"]).is_file():
+    raise SystemExit(f"konfig.json: prompt_datei nicht gefunden: {einstellungen['prompt_datei']}")
+
+# "Sprecher: Satz"-Zeilen des aktuellen Raums, neueste zuletzt; nur im Arbeitsspeicher.
 gedaechtnis = deque(maxlen=KONTEXT_FENSTER)
 
-letzte_antwort_zeit = 0.0   # time.monotonic() der letzten Bot-Nachricht
+letzte_antwort_zeit = float("-inf")   # time.monotonic() der letzten Bot-Nachricht
 
 
 class TranskriptPaket(BaseModel):
-    """Paket von bot.js — Feldnamen nur zusammen mit bot.js ändern."""
+    """Ein fertiger Satz von bot.js. Feldnamen nur zusammen mit bot.js ändern."""
     text: str
     sprecher: str
     nachricht_id: str
-    zeitstempel: str   # Empfangszeit im Browser
-    quelle: str = "jitsi"         # "jitsi" oder "whisper"
-    nur_vergleich: bool = False   # Modus "beide": nur protokollieren, der Agent sieht den Satz nicht
+    zeitstempel: str   # Sendezeit im Browser
 
 
 class TonPaket(BaseModel):
     """Tonstück von bot.js: ein Satz als WAV (Base64)."""
     ton_base64: str
     nachricht_id: str
+
+
+class EinstellungsPaket(BaseModel):
+    """Von der Bot-Seite; nur die gesetzten Felder werden geändert."""
+    raum: str | None = None
+    bot_name: str | None = None
+    prompt_datei: str | None = None
 
 
 # ─── Helfer ──────────────────────────────────────────────────
@@ -80,36 +106,50 @@ def sperrzeit_aktiv() -> bool:
     return time.monotonic() - letzte_antwort_zeit < SPERRZEIT_SEKUNDEN
 
 
-def sperrzeit_starten() -> None:
+def sperrzeit_beanspruchen() -> bool:
+    """Prüft und startet die Sperrzeit in einem Schritt. False, wenn sie noch läuft."""
     global letzte_antwort_zeit
-    letzte_antwort_zeit = time.monotonic()
+
+    with sperre:
+        if sperrzeit_aktiv():
+            return False
+
+        letzte_antwort_zeit = time.monotonic()
+        return True
+
+
+def verfuegbare_prompts() -> list[str]:
+    return sorted(datei.as_posix() for datei in PROMPT_ORDNER.glob("*.txt"))
+
+
+def system_prompt() -> str:
+    """Der aktive Prompt, jedes Mal frisch gelesen: Umschalten und Bearbeiten wirken sofort."""
+    text = Path(einstellungen["prompt_datei"]).read_text(encoding="utf-8")
+    return text.replace(PLATZHALTER_BOT_NAME, einstellungen["bot_name"])
 
 
 def vergangene_ms(start: float) -> int:
     return round((time.monotonic() - start) * 1000)
 
 
-def baue_nutzer_text(kontext: deque) -> str:
-    """Gedächtnis als Text; der neueste Satz steht getrennt, nur auf ihn soll das Modell reagieren."""
-    saetze = list(kontext)
+def einzeilig(text: str) -> str:
+    """Zeilenumbrüche und doppelte Leerzeichen raus: ein Name darf im Prompt nicht wie eine neue Zeile aussehen."""
+    return " ".join(text.split())
 
-    if not saetze:
+
+def baue_nutzer_text(kontext: list[str]) -> str:
+    """Gedächtnis als Text; der neueste Satz steht getrennt, nur auf ihn soll das Modell reagieren."""
+    if not kontext:
         return "NEUESTER SATZ:\n(nichts)"
 
-    bisher = "\n".join(saetze[:-1]) or "(noch nichts)"
+    bisher = "\n".join(kontext[:-1]) or "(noch nichts)"
 
-    return f"GESPRÄCH BISHER:\n{bisher}\n\nNEUESTER SATZ:\n{saetze[-1]}"
+    return f"GESPRÄCH BISHER:\n{bisher}\n\nNEUESTER SATZ:\n{kontext[-1]}"
 
 
 def parse_aktion(text: str) -> dict | None:
-    """Modellantwort → Dictionary; entfernt Markdown-Zäune und Geplauder. None, wenn kein JSON."""
+    """Modellantwort → Dictionary; Markdown-Zäune und Geplauder drumherum fallen weg. None, wenn kein JSON."""
     try:
-        text = text.strip()
-
-        if text.startswith("```"):
-            zeilen = [z for z in text.splitlines() if not z.strip().startswith("```")]
-            text = "\n".join(zeilen)
-
         anfang, ende = text.find("{"), text.rfind("}")
 
         if anfang == -1 or ende == -1:
@@ -126,33 +166,31 @@ def parse_aktion(text: str) -> dict | None:
 
 
 # ─── Agenten ─────────────────────────────────────────────────
+# paket: der neueste Satz. kontext: das Gedächtnis als Liste von "Sprecher: Satz", neueste zuletzt.
 
-def entscheide_schluesselwort(paket: TranskriptPaket, kontext: deque) -> dict:
+def entscheide_schluesselwort(paket: TranskriptPaket, kontext: list[str]) -> dict:
     """Ohne LLM: antwortet fest, wenn das Schlüsselwort fällt. Gut zum Debuggen."""
     if SCHLUESSELWORT not in paket.text.lower():
         return schweigen()
 
-    if sperrzeit_aktiv():
-        melde("sperrzeit", "aktiv — schweige", stelle="schluesselwort")
-        return schweigen()
-
-    sperrzeit_starten()
     return {"aktion": "chat", "text": "Ich habe das Schlüsselwort gehört!"}
 
 
-def entscheide_llm(paket: TranskriptPaket, kontext: deque) -> dict:
+def entscheide_llm(paket: TranskriptPaket, kontext: list[str]) -> dict:
     """Lässt das Modell entscheiden; jeder Fehler endet in schweigen()."""
+    # Spart die Anfrage: während der Sperrzeit würde die Antwort ohnehin verworfen.
     if sperrzeit_aktiv():
-        melde("sperrzeit", "aktiv — schweige", stelle="vor_llm")
+        melde("sperrzeit", "aktiv, das Modell wird nicht gefragt", stelle="vor_llm")
         return schweigen()
 
     nutzer_text = baue_nutzer_text(kontext)
-    protokolliere("llm_anfrage", modell=MODELL,
-                  prompt_zeichen=len(SYSTEM_PROMPT) + len(nutzer_text))
     start = time.monotonic()
 
     try:
-        roh = frage_llm(SYSTEM_PROMPT, nutzer_text)
+        prompt = system_prompt()
+        protokolliere("llm_anfrage", modell=MODELL, prompt_datei=einstellungen["prompt_datei"],
+                      prompt_zeichen=len(prompt) + len(nutzer_text))
+        roh = frage_llm(prompt, nutzer_text)
     except Exception as fehler:
         melde("llm_fehler", str(fehler), fehler=str(fehler), dauer_ms=vergangene_ms(start))
         return schweigen()
@@ -162,18 +200,7 @@ def entscheide_llm(paket: TranskriptPaket, kontext: deque) -> dict:
 
     aktion = parse_aktion(roh)
 
-    if aktion is None:
-        return schweigen()
-
-    # Zweite Prüfung: eine parallele Anfrage kann inzwischen geantwortet haben.
-    if aktion.get("aktion") == "chat":
-        if sperrzeit_aktiv():
-            melde("sperrzeit", "nach LLM — verwerfe doppelte Antwort", stelle="nach_llm")
-            return schweigen()
-
-        sperrzeit_starten()
-
-    return aktion
+    return schweigen() if aktion is None else aktion
 
 
 # ─── Agentenwechsel: nur diese Zeile ─────────────────────────
@@ -183,7 +210,7 @@ AGENT = entscheide_llm
 
 # ─── Validierung ─────────────────────────────────────────────
 
-ERLAUBTE_AKTIONEN = {"chat", "nichts"}
+ERLAUBTE_AKTIONEN = ("chat", "nichts")
 
 
 def validiere(aktion) -> dict:
@@ -214,44 +241,7 @@ def validiere(aktion) -> dict:
     return aktion
 
 
-# ─── Gemeinsame Kette ────────────────────────────────────────
-
-def verarbeite(paket: TranskriptPaket) -> dict:
-    """Ein Satz rein, eine Aktion raus; egal ob er von Jitsi oder von Whisper kommt."""
-    melde("transkript_empfangen", f"[{paket.zeitstempel}] {paket.sprecher}: {paket.text}",
-          sprecher=paket.sprecher, text=paket.text, quelle=paket.quelle,
-          nachricht_id=paket.nachricht_id, bot_zeit=paket.zeitstempel)
-
-    gedaechtnis.append(f"{paket.sprecher}: {paket.text}")
-
-    print(f"--- Kontext ({len(gedaechtnis)}/{gedaechtnis.maxlen or '∞'}) ---")
-    for satz in gedaechtnis:
-        print("   ", satz)
-
-    aktion = validiere(AGENT(paket, gedaechtnis))
-    protokolliere("aktion", aktion=aktion["aktion"], text=aktion.get("text"),
-                  agent=AGENT.__name__)
-
-    # Eigene Antwort merken, sonst beantwortet das Modell die Bitte erneut.
-    if aktion["aktion"] == "chat":
-        gedaechtnis.append(f"{BOT_NAME}: {aktion['text']}")
-
-    return aktion
-
-
-# ─── Endpunkte ───────────────────────────────────────────────
-
-@anwendung.post("/transkript")
-def transkript_empfangen(paket: TranskriptPaket) -> dict:
-    """Ein fertiger Satz, von Jitsi oder von Whisper (siehe /ton)."""
-    if paket.nur_vergleich:
-        melde("vergleich_jitsi", f"[{paket.zeitstempel}] {paket.sprecher}: {paket.text}",
-              sprecher=paket.sprecher, text=paket.text,
-              nachricht_id=paket.nachricht_id, bot_zeit=paket.zeitstempel)
-        return schweigen()
-
-    return verarbeite(paket)
-
+# ─── Endpunkte: Gespräch ─────────────────────────────────────
 
 @anwendung.post("/ton")
 def ton_empfangen(paket: TonPaket) -> dict:
@@ -259,7 +249,14 @@ def ton_empfangen(paket: TonPaket) -> dict:
     start = time.monotonic()
 
     try:
-        wav = base64.b64decode(paket.ton_base64)
+        if len(paket.ton_base64) > MAX_TON_ZEICHEN:
+            raise ValueError("Tonstück zu groß")
+
+        wav = base64.b64decode(paket.ton_base64, validate=True)
+
+        if not wav:
+            raise ValueError("Tonstück leer")
+
         text = transkribiere(wav)
     except Exception as fehler:
         melde("whisper_fehler", str(fehler), fehler=str(fehler),
@@ -272,3 +269,107 @@ def ton_empfangen(paket: TonPaket) -> dict:
           nachricht_id=paket.nachricht_id)
 
     return {"transkript": text}
+
+
+@anwendung.post("/transkript")
+def transkript_empfangen(paket: TranskriptPaket) -> dict:
+    """Ein fertiger Satz rein, eine Aktion raus."""
+    paket.sprecher = einzeilig(paket.sprecher)[:MAX_NAME_LAENGE] or UNBEKANNT
+    paket.text = einzeilig(paket.text)[:MAX_SATZ_LAENGE]
+
+    if not paket.text:
+        return schweigen()
+
+    melde("transkript_empfangen", f"[{paket.zeitstempel}] {paket.sprecher}: {paket.text}",
+          sprecher=paket.sprecher, text=paket.text,
+          nachricht_id=paket.nachricht_id, bot_zeit=paket.zeitstempel)
+
+    # Der Agent bekommt eine Kopie: parallele Anfragen verändern das Gedächtnis währenddessen.
+    with sperre:
+        gedaechtnis.append(f"{paket.sprecher}: {paket.text}")
+        kontext = list(gedaechtnis)
+
+    aktion = validiere(AGENT(paket, kontext))
+
+    # Gilt für jeden Agenten: von zwei parallelen Antworten kommt nur die erste durch.
+    if aktion["aktion"] != "nichts" and not sperrzeit_beanspruchen():
+        melde("sperrzeit", "aktiv, Antwort verworfen", stelle="nach_agent")
+        aktion = schweigen()
+
+    protokolliere("aktion", aktion=aktion["aktion"], text=aktion.get("text"),
+                  agent=AGENT.__name__)
+
+    # Eigene Antwort merken, sonst beantwortet das Modell die Bitte erneut.
+    if aktion["aktion"] == "chat":
+        with sperre:
+            gedaechtnis.append(f"{einstellungen['bot_name']}: {aktion['text']}")
+
+    return aktion
+
+
+# ─── Endpunkte: Einstellungen ────────────────────────────────
+
+def auskunft() -> dict:
+    return {**einstellungen, "prompts": verfuegbare_prompts()}
+
+
+@anwendung.get("/einstellungen")
+def einstellungen_lesen() -> dict:
+    """Was gerade gilt und welche Prompts zur Auswahl stehen."""
+    return auskunft()
+
+
+@anwendung.post("/einstellungen")
+def einstellungen_aendern(paket: EinstellungsPaket) -> dict:
+    """Ändert Raum, Bot-Name oder Prompt, bis der Server neu startet; konfig.json bleibt unberührt."""
+    global letzte_antwort_zeit
+
+    gewuenscht = {}
+
+    if paket.prompt_datei is not None:
+        if paket.prompt_datei not in verfuegbare_prompts():
+            raise HTTPException(400, f"Unbekannte Prompt-Datei: {paket.prompt_datei}")
+        gewuenscht["prompt_datei"] = paket.prompt_datei
+
+    for feld in ("raum", "bot_name"):
+        wert = getattr(paket, feld)
+        if wert is None:
+            continue
+
+        wert = einzeilig(wert)
+        if not wert or len(wert) > MAX_NAME_LAENGE:
+            raise HTTPException(400, f"{feld} fehlt oder ist länger als {MAX_NAME_LAENGE} Zeichen")
+        gewuenscht[feld] = wert
+
+    with sperre:
+        aenderungen = {feld: wert for feld, wert in gewuenscht.items() if einstellungen[feld] != wert}
+
+        # Anderer Raum = anderes Gespräch: Gedächtnis und Sperrzeit beginnen von vorn.
+        if "raum" in aenderungen:
+            gedaechtnis.clear()
+            letzte_antwort_zeit = float("-inf")
+            setze_raum(aenderungen["raum"])
+
+        einstellungen.update(aenderungen)
+
+    if aenderungen:
+        melde("einstellung", ", ".join(f"{feld} = {wert}" for feld, wert in aenderungen.items()),
+              **aenderungen)
+
+    return auskunft()
+
+
+# ─── Endpunkte: Bot-Seite ────────────────────────────────────
+
+@anwendung.get("/")
+def startseite() -> FileResponse:
+    return seiten_datei("index.html")
+
+
+@anwendung.get("/{datei}")
+def seiten_datei(datei: str) -> FileResponse:
+    """Eine Datei der Bot-Seite. Ohne Zwischenspeicher, damit Änderungen sofort im Browser ankommen."""
+    if datei not in SEITEN_DATEIEN:
+        raise HTTPException(404, "Diese Datei gehört nicht zur Bot-Seite")
+
+    return FileResponse(datei, media_type=SEITEN_DATEIEN[datei], headers={"Cache-Control": "no-cache"})
