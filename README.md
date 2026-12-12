@@ -23,7 +23,10 @@ Sprechen  →  Transkription  →  Bot (Browser)  →  Python-Server  →  LLM
 - Python 3.13 oder neuer
 - Ein **API-Schlüssel** eines OpenAI-kompatiblen Anbieters (Chat-Modell und Whisper), z. B. OpenAI.
   Andere Anbieter stellt man über `LLM_BASIS_URL` in der `.env` ein
-- Eine Jitsi-Instanz (Standard: `meet.jit.si`, einstellbar über `jitsi_domain` in `konfig.json`)
+- Eine Jitsi-Instanz (Standard: `meet.jit.si`, einstellbar über `jitsi_domain` in `konfig.json`
+  und in `index.html`). Auf `meet.jit.si` braucht ein Raum einen angemeldeten Moderator: beim ersten
+  Beitritt im Bot-Fenster auf „Ich leite die Konferenz“ klicken und anmelden. Andere Jitsi-Server müssen
+  erlauben, dass sie in fremde Seiten eingebettet werden
 - Zwei Terminals und Chrome, Edge oder Opera (nur sie können den Ton eines Tabs mitschneiden)
 
 ### Einrichten

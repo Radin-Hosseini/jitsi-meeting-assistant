@@ -1,5 +1,5 @@
 {
-    "raum": "radin-agent-test-2",
+    "raum": "mein-team-raum",
     "jitsi_domain": "meet.jit.si",
     "bot_name": "Meeting Assistant",
     "agenten_server_adresse": "http://localhost:8000/transkript",
