@@ -23,7 +23,10 @@ Sprechen  →  Jitsi transkribiert  →  Bot (Browser)  →  Python-Server  → 
 - Python 3.13 oder neuer
 - Ein **API-Schlüssel** eines OpenAI-kompatiblen Anbieters (Chat-Modell und Whisper), z. B. OpenAI.
   Andere Anbieter stellt man über `LLM_BASIS_URL` in der `.env` ein
-- Eine Jitsi-Instanz (Standard: `meet.jit.si`, einstellbar über `jitsi_domain` in `konfig.json`)
+- Eine Jitsi-Instanz (Standard: `meet.jit.si`, einstellbar über `jitsi_domain` in `konfig.json`
+  und in `index.html`). Auf `meet.jit.si` braucht ein Raum einen angemeldeten Moderator: beim ersten
+  Beitritt im Bot-Fenster auf „Ich leite die Konferenz“ klicken und anmelden. Andere Jitsi-Server müssen
+  erlauben, dass sie in fremde Seiten eingebettet werden
 - Zwei Terminals und ein Browser
 
 ### Einrichten
@@ -60,8 +63,8 @@ python3 -m http.server 8080
 **Browser:** <http://localhost:8080> öffnen. Der Bot tritt als „Meeting Assistant" bei.
 Erscheint eine Vorschaltseite, einmal auf *Beitreten* klicken.
 
-> **Der Bot muss als Erster in den Raum.** Auf dieser Jitsi-Instanz wird der erste
-> Teilnehmer Moderator, und nur der Moderator kann Untertitel starten.
+> **Der Bot muss Moderator sein**, denn nur der Moderator kann Untertitel starten. Deshalb
+> zuerst den Bot beitreten lassen und im Bot-Fenster als Moderator anmelden.
 
 **Jetzt selbst beitreten** (zweiter Tab oder zweites Gerät):
 `https://meet.jit.si/<dein Raumname>`
