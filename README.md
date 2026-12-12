@@ -33,7 +33,9 @@ Das Projekt ist in drei Schritten entstanden. Jede Version liegt in einem eigene
 - Python 3.10 oder neuer (entwickelt mit 3.13)
 - Ein **API-Schlüssel** eines OpenAI-kompatiblen Anbieters (Chat-Modell und Whisper), z. B. OpenAI.
   Andere Anbieter stellt man über `LLM_BASIS_URL` in der `.env` ein
-- Eine Jitsi-Instanz (Standard: `meet.jit.si`, einstellbar über `jitsi_domain` in `konfig.json`)
+- Eine Jitsi-Instanz (Standard: `meet.ffmuc.net`, ein freier Jitsi-Server ohne Anmeldung; einstellbar über
+  `jitsi_domain` in `konfig.json`). Auf `meet.jit.si` kommt der Bot nur in einen Raum, den vorher ein
+  angemeldeter Moderator eröffnet hat
 - Ein Terminal und ein aktueller Chrome (damit ist der Bot erprobt)
 
 Die Befehle gelten für macOS und Linux. Unter Windows heißt es `.venv\Scripts\` statt
@@ -71,7 +73,7 @@ klicken. Die Bot-Seite zeigt kein Meeting, sondern was der Bot tut: wen er hört
 gesagt wird und was er antwortet.
 
 **Jetzt selbst beitreten** (zweites Gerät oder zweiter Tab): Der Link „Meeting öffnen“
-über dem Raum-Feld führt ins Meeting, also zu `https://meet.jit.si/<dein Raumname>`.
+über dem Raum-Feld führt ins Meeting, also zu `https://meet.ffmuc.net/<dein Raumname>`.
 
 Sobald du mit Mikrofon im Raum bist, erscheint links unter „Im Raum“ dein Name mit einem
 Pegelbalken. Daran siehst du, ob der Bot dich hört. Was du sagst, steht kurz darauf unter

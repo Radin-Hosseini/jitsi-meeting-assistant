@@ -1,6 +1,6 @@
 {
     "raum": "mein-team-raum",
-    "jitsi_domain": "meet.jit.si",
+    "jitsi_domain": "meet.ffmuc.net",
     "bot_name": "Meeting Assistant",
     "whisper_modell": "whisper-1",
     "sprache": "de",
